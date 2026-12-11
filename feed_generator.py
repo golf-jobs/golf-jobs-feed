@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Golf Jobs — master XML feed generator for JBoard.
-Enforces strict taxonomy mapping, anti-keyword filtering (excluding company names), public advert URLs, optimized ATS API querying, and a 30-day freshness limit.
+Enforces strict taxonomy mapping, anti-keyword filtering, full job descriptions only, optimized ATS API querying, and a 30-day freshness limit.
 """
 
 import argparse
@@ -23,6 +23,7 @@ REQUEST_TIMEOUT = 25
 RETRIES = 3                   
 RETRY_BACKOFF = 3             
 USER_AGENT = "golf-jobs-feed/1.0 (+https://www.golf-jobs.com)"
+MIN_DESC_CHARS = 100
 
 # --- STRICT TAXONOMY MAPPERS ---
 def map_category(raw_cat, title, desc):
@@ -94,6 +95,18 @@ def _http_text(url, headers=None):
 
 def _clean_html(text): return str(text) if text else ""
 
+def _has_real_description(desc):
+    if not desc:
+        return False
+    plain = re.sub(r"<[^>]+>", " ", str(desc))
+    plain = re.sub(r"\s+", " ", html.unescape(plain)).strip()
+    if len(plain) < MIN_DESC_CHARS:
+        return False
+    lower = plain.lower()
+    if "view full job details" in lower or "view full details and apply" in lower:
+        return False
+    return True
+
 def _to_rfc822(value):
     if not value: return datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
     try:
@@ -107,6 +120,10 @@ def _to_rfc822(value):
     except Exception: return datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
 
 def make_job(source_slug, native_id, title, company, apply_url, description="", location="", category="", job_type="", remote=False, posted=None, salary_min="", salary_max="", currency="", interval=""):
+    # FULL DESCRIPTION GUARDRAIL
+    if not _has_real_description(description):
+        return None
+
     if posted:
         try:
             if isinstance(posted, (int, float)):
@@ -155,12 +172,30 @@ def fetch_recruitee(src):
 
 def fetch_smartrecruiters(src):
     base = f"https://api.smartrecruiters.com/v1/companies/{src['token']}/postings"
+    q_param = "&q=golf" if src.get("golf_only") else ""
     jobs, offset, limit = [], 0, 100
     while True:
-        content = _http(f"{base}?limit={limit}&offset={offset}").get("content", [])
+        content = _http(f"{base}?limit={limit}&offset={offset}{q_param}").get("content", [])
         for p in content:
             loc = p.get("location", {}) or {}
-            jobs.append(make_job(src["slug"], p["id"], p.get("name"), src["company"], f"https://jobs.smartrecruiters.com/{src['token']}/{p['id']}", f"<p>View full job details and apply on the {src['company']} careers site.</p>", ", ".join(filter(None, [loc.get("city"), loc.get("region"), loc.get("country")])), (p.get("function") or {}).get("label", ""), (p.get("typeOfEmployment") or {}).get("label", ""), posted=p.get("releasedDate")))
+            desc_parts = []
+            try:
+                time.sleep(0.15)
+                detail = _http(f"{base}/{p['id']}")
+                sections = (detail.get("jobAd") or {}).get("sections") or {}
+                for key in ("companyDescription", "jobDescription", "qualifications", "additionalInformation"):
+                    sec = sections.get(key) or {}
+                    text = sec.get("text", "")
+                    if text:
+                        sec_title = sec.get("title", "")
+                        if sec_title:
+                            desc_parts.append(f"<h3>{escape(sec_title)}</h3>{text}")
+                        else:
+                            desc_parts.append(text)
+            except Exception:
+                pass
+            desc_html = "\n".join(desc_parts)
+            jobs.append(make_job(src["slug"], p["id"], p.get("name"), src["company"], f"https://jobs.smartrecruiters.com/{src['token']}/{p['id']}", desc_html, ", ".join(filter(None, [loc.get("city"), loc.get("region"), loc.get("country")])), (p.get("function") or {}).get("label", ""), (p.get("typeOfEmployment") or {}).get("label", ""), posted=p.get("releasedDate")))
         if len(content) < limit: break
         offset += limit
     return jobs
@@ -195,14 +230,16 @@ def fetch_workday(src):
         postings = data.get("jobPostings", [])
         for p in postings:
             ext = p.get("externalPath", "")
-            apply_url = f"https://{host}/en-US/{site}{ext}" if ext else ""
-            native = ext.rsplit("/", 1)[-1] if ext else p.get("bulletFields", [""])[0]
-            desc_html = f"<p>View full details and apply on the {src['company']} career site.</p>"
-            if ext:
-                try:
-                    fetched_desc = _http(f"{base}{ext}", method="GET").get("jobPostingInfo", {}).get("jobDescription", "")
-                    if fetched_desc: desc_html = fetched_desc
-                except Exception: pass
+            if not ext:
+                continue
+            apply_url = f"https://{host}/en-US/{site}{ext}"
+            native = ext.rsplit("/", 1)[-1]
+            desc_html = ""
+            try:
+                time.sleep(0.25)  # Prevent Workday rate-limiting
+                desc_html = _http(f"{base}{ext}", method="GET").get("jobPostingInfo", {}).get("jobDescription", "")
+            except Exception:
+                pass
             jobs.append(make_job(src["slug"], native, p.get("title"), src["company"], apply_url, desc_html, p.get("locationsText", ""), posted=p.get("postedOn", "")))
         if offset >= data.get("total", 0) or not postings: break
         offset += 20
@@ -250,7 +287,7 @@ def fetch_networx(src):
         if m.group(2) in seen: continue
         seen.add(m.group(2))
         title = re.sub(r'<[^>]+>', '', m.group(3)).strip()
-        if title and "apply" not in title.lower(): jobs.append(make_job(src["slug"], m.group(2), title, src["company"], f"https://{src['host']}{m.group(1)}", f"<p>View full job details and apply on the {src['company']} careers site.</p>"))
+        if title and "apply" not in title.lower(): jobs.append(make_job(src["slug"], m.group(2), title, src["company"], f"https://{src['host']}{m.group(1)}", ""))
     return jobs
 
 def fetch_harri(src):
@@ -258,16 +295,16 @@ def fetch_harri(src):
     for m in re.finditer(rf'href="(/({src["token"]}|[A-Za-z0-9\-]+)/job/(\d+)-([^"]+))"', text, re.IGNORECASE):
         if m.group(3) in seen: continue
         seen.add(m.group(3))
-        jobs.append(make_job(src["slug"], m.group(3), m.group(4).replace("-", " ").title(), src["company"], f"https://harri.com{m.group(1)}", f"<p>View full job details and apply on the {src['company']} careers site.</p>"))
+        jobs.append(make_job(src["slug"], m.group(3), m.group(4).replace("-", " ").title(), src["company"], f"https://harri.com{m.group(1)}", ""))
     return jobs
 
 def fetch_quintadolago(src):
     text = _http_text("https://www.quintadolago.com/en/careers/")
-    return [make_job(src["slug"], m.group(1).strip().replace(" ", "-").lower(), m.group(1).strip(), src["company"], "https://www.quintadolago.com/en/careers/", "<p>View full job details on the Quinta do Lago careers site.</p>", category=m.group(2).strip()) for m in re.finditer(r'\*\s*([^\*]+?)\s*Department:\s*([^\.]+)\.', text, re.IGNORECASE)]
+    return [make_job(src["slug"], m.group(1).strip().replace(" ", "-").lower(), m.group(1).strip(), src["company"], "https://www.quintadolago.com/en/careers/", "", category=m.group(2).strip()) for m in re.finditer(r'\*\s*([^\*]+?)\s*Department:\s*([^\.]+)\.', text, re.IGNORECASE)]
 
 def fetch_rezoomo(src):
     text = _http_text(f"https://www.rezoomo.com/company/{src['token']}/jobs/")
-    return [make_job(src["slug"], m.group(1).split("/")[-1] or m.group(1).split("/")[-2], m.group(2).strip(), src["company"], "https://www.rezoomo.com" + m.group(1), f"<p>View full job details on the {src['company']} careers site.</p>") for m in re.finditer(r'<a[^>]+href="(/job/[^"]+)"[^>]*>.*?<h[23][^>]*>(.*?)</h[23]>', text, re.IGNORECASE | re.DOTALL)]
+    return [make_job(src["slug"], m.group(1).split("/")[-1] or m.group(1).split("/")[-2], m.group(2).strip(), src["company"], "https://www.rezoomo.com" + m.group(1), "") for m in re.finditer(r'<a[^>]+href="(/job/[^"]+)"[^>]*>.*?<h[23][^>]*>(.*?)</h[23]>', text, re.IGNORECASE | re.DOTALL)]
 
 def fetch_adidas(src):
     try: data = _http("https://careers.adidas-group.com/api/jobs/search?keywords=golf&locale=en&limit=1000")
@@ -282,7 +319,7 @@ def fetch_ultipro(src):
         except Exception: return jobs
         opportunities = data.get("opportunities", [])
         for p in opportunities:
-            jobs.append(make_job(src["slug"], p.get("Id"), p.get("Title"), src["company"], f"https://{host}/{tenant}/JobBoard/{board}/OpportunityDetail?opportunityId={p.get('Id')}", f"<p>View full job details and apply on the {src['company']} careers site.</p>", posted=p.get("PostedDate")))
+            jobs.append(make_job(src["slug"], p.get("Id"), p.get("Title"), src["company"], f"https://{host}/{tenant}/JobBoard/{board}/OpportunityDetail?opportunityId={p.get('Id')}", p.get("BriefDescription", ""), posted=p.get("PostedDate")))
         if len(opportunities) < 50: break
         skip += 50
     return jobs
@@ -396,7 +433,6 @@ def main():
                     if any(anti in title_lower for anti in anti_keywords):
                         continue
                         
-                    # BUG FIX: Company name removed from search string to prevent bypassing the filter
                     search_text = f"{title_lower} {j.get('category','').lower()} {j.get('description','').lower()}"
                     if any(k in search_text for k in keywords): filtered.append(j)
                 report.append(f"FILTER {src['company']}: kept {len(filtered)} of {len(jobs)} jobs")
