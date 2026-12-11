@@ -10,41 +10,54 @@ permissions:
   pages: write
   id-token: write
 
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
 jobs:
-  build-and-publish:
+  build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          
+
       - name: Cache Club Database
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: clubs.db
           key: ${{ runner.os }}-sqlite-db-v2-${{ github.run_id }}
           restore-keys: |
             ${{ runner.os }}-sqlite-db-v2-
-            
+
       - name: Create Public Folder
         run: mkdir -p public
-        
-      - name: Preserve Enterprise Feed (If Exists)
-        run: curl -sSf https://golf-jobs.github.io/golf-jobs-feed/feed.xml -o public/feed.xml || echo "No enterprise feed yet"
-        
+
       - name: Run Global Club Crawler
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python3 club_crawler.py
-        
+
+      - name: Preserve Enterprise Feed (If Exists)
+        run: curl -sSf https://golf-jobs.github.io/golf-jobs-feed/feed.xml -o public/feed.xml || echo "No enterprise feed yet"
+
       - name: Upload Artifact
         uses: actions/upload-pages-artifact@v3
         with:
           path: public
-          
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Wait for artifact indexing
+        run: sleep 10
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
