@@ -31,7 +31,7 @@ jobs:
         run: python3 feed_generator.py --config sources.json --out public/feed.xml
 
       - name: Preserve Independent Clubs Feed (If Exists)
-        run: curl -sSf https://golf-jobs.github.io/golf-jobs-feed/clubs.xml -o public/clubs.xml || echo "No clubs feed yet"
+        run: curl -sSf https://golf-jobs.github.io/golf-jobs-feed/independent_clubs.xml -o public/independent_clubs.xml || echo "No clubs feed yet"
 
       - name: Upload Artifact
         uses: actions/upload-pages-artifact@v3
