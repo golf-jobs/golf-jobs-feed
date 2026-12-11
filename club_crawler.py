@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
 Global Independent Club Crawler & AI Parser
-Discovers career pages across 28,600+ club domains, pre-filters non-hiring/soft-404 pages,
-uses Gemini Flash to extract full HTML job descriptions, city/region locations, and salaries,
-preserves active jobs in SQLite with strict foreign-key deletions, rotates daily scans fairly,
-and guarantees non-blocking shutdown well before GitHub Actions' 6-hour runner limit.
+Discovers career pages across 28,600+ club domains, excludes employers already covered by sources.json,
+pre-filters non-hiring/soft-404 pages, uses Gemini Flash to extract full HTML job descriptions,
+city/region locations, and salaries, preserves active jobs in SQLite with strict foreign-key deletions,
+rotates daily scans fairly, enforces the 5 Google-synced JBoard Job Types, and guarantees non-blocking
+shutdown well before GitHub Actions' 6-hour runner limit.
 """
 
 import concurrent.futures
@@ -27,6 +28,7 @@ from xml.sax.saxutils import escape
 
 # --- CONFIGURATION ---
 CSV_FILE = "Data Golf Clubs September 2020.xlsx - Sheet1.csv"
+SOURCES_FILE = "sources.json"
 DB_FILE = "clubs.db"
 OUTPUT_XML = "public/independent_clubs.xml"
 
@@ -81,6 +83,13 @@ EMPTY_VACANCY_PHRASES = (
     "we do not currently have any vacancies",
 )
 
+THIRD_PARTY_ATS_DOMAINS = (
+    "myworkdayjobs.com", "current-vacancies.com", "teamtailor.com", "talentplushire.com",
+    "betterteam.com", "talosats-careers.com", "applytojob.com", "applicantpro.com",
+    "csod.com", "ultipro.com", "greenhouse.io", "lever.co", "smartrecruiters.com",
+    "workable.com", "recruitee.com", "ashbyhq.com", "dayforcehcm.com", "harri.com", "rezoomo.com"
+)
+
 ALLOWED_JOB_TYPES = {"Full-time", "Part-time", "Contract", "Internship", "Temp"}
 
 
@@ -112,6 +121,40 @@ def _normalize_path(url):
         return (p.netloc.lower().lstrip("www."), p.path.rstrip("/") or "/")
     except Exception:
         return ("", "/")
+
+
+def _root_domain(url):
+    try:
+        host = urllib.parse.urlsplit(url).netloc.lower().lstrip("www.")
+    except Exception:
+        return ""
+    if not host or any(ats in host for ats in THIRD_PARTY_ATS_DOMAINS):
+        return ""
+    parts = host.split(".")
+    if len(parts) >= 3 and parts[-2] in ("co", "com", "org", "net", "gov", "ac") and len(parts[-1]) == 2:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else host
+
+
+def _load_enterprise_exclusions():
+    """Returns (company_names_lower, first_party_root_domains) covered by enabled sources.json entries."""
+    names, domains = set(), set()
+    if not os.path.exists(SOURCES_FILE):
+        return names, domains
+    try:
+        with open(SOURCES_FILE, "r", encoding="utf-8") as sf:
+            for s in json.load(sf).get("sources", []):
+                if isinstance(s, dict) and s.get("enabled", True):
+                    comp = (s.get("company") or "").strip().lower()
+                    if comp:
+                        names.add(comp)
+                    if s.get("url"):
+                        rd = _root_domain(s["url"])
+                        if rd:
+                            domains.add(rd)
+    except Exception:
+        pass
+    return names, domains
 
 
 def _safe_fetch_html(url):
@@ -280,12 +323,32 @@ def init_db():
 
 
 def load_csv_to_db(conn):
-    """Syncs all CSV rows via INSERT OR IGNORE and rescues any concatenated overflow row (e.g., line 28610)."""
+    """
+    Syncs CSV rows via INSERT OR IGNORE, rescues any concatenated overflow row (e.g., line 28610),
+    and excludes/purges any employer already enabled in sources.json to prevent cross-feed duplicates.
+    """
+    ent_names, ent_domains = _load_enterprise_exclusions()
+    c = conn.cursor()
+
+    def _is_enterprise_covered(club_name, club_url):
+        if (club_name or "").strip().lower() in ent_names:
+            return True
+        rd = _root_domain(club_url)
+        return bool(rd and rd in ent_domains)
+
+    # Purge any previously cached enterprise overlaps from SQLite so they never duplicate feed.xml
+    if ent_names or ent_domains:
+        existing_rows = c.execute("SELECT url, name FROM clubs").fetchall()
+        overlap_urls = [(u,) for (u, n) in existing_rows if _is_enterprise_covered(n, u)]
+        if overlap_urls:
+            c.executemany("DELETE FROM jobs WHERE club_url = ?", overlap_urls)
+            c.executemany("DELETE FROM clubs WHERE url = ?", overlap_urls)
+            conn.commit()
+
     if not os.path.exists(CSV_FILE):
         print(f"Warning: {CSV_FILE} not found. Running against existing SQLite DB.")
         return
 
-    c = conn.cursor()
     print("Syncing CSV clubs into local SQLite database...")
     to_insert = []
     with open(CSV_FILE, "r", encoding="utf-8", errors="ignore") as f:
@@ -298,15 +361,16 @@ def load_csv_to_db(conn):
                 url = (row[6] or "").strip()
                 name = (row[1] or "Unknown Club").strip() or "Unknown Club"
                 country = (row[3] or "").strip()
-                if url.startswith("http"):
+                if url.startswith("http") and not _is_enterprise_covered(name, url):
                     to_insert.append((url, name, country, "", "", 0))
 
+            # Self-healing check for rows pasted without a newline at column 124+ (rescues The Belfry Hotel & Resort)
             if len(row) >= header_len + 6:
                 extra = row[header_len:]
                 e_name = (extra[0] or "").strip()
                 e_country = (extra[2] or "").strip() if len(extra) > 2 else ""
                 e_url = next((cell.strip() for cell in extra if cell.strip().startswith("http")), "")
-                if e_url and e_name:
+                if e_url and e_name and not _is_enterprise_covered(e_name, e_url):
                     to_insert.append((e_url, e_name, e_country, "", "", 0))
 
     c.executemany(
