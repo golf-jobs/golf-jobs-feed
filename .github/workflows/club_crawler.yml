@@ -18,19 +18,31 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Cache Club Database
-        uses: actions/cache@v4
+        id: cache-clubs-db
+        uses: actions/cache@v6
         with:
           path: clubs.db
           key: ${{ runner.os }}-sqlite-db-v2-${{ github.run_id }}
           restore-keys: |
             ${{ runner.os }}-sqlite-db-v2-
+
+      - name: Verify Restored SQLite Cache
+        run: |
+          if [ -f clubs.db ]; then
+            DB_SIZE=$(du -h clubs.db | cut -f1)
+            echo "Restored clubs.db from cache (${DB_SIZE})"
+          else
+            echo "No cached clubs.db found; initializing fresh database from CSV"
+          fi
 
       - name: Create Public Folder
         run: mkdir -p public
@@ -40,11 +52,31 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python3 club_crawler.py
 
-      - name: Preserve Enterprise Feed (If Exists)
-        run: curl -sSf https://golf-jobs.github.io/golf-jobs-feed/feed.xml -o public/feed.xml || echo "No enterprise feed yet"
+      - name: Write Crawler Health Summary
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import os, sqlite3
+          size_mb = os.path.getsize("clubs.db") / (1024 * 1024) if os.path.exists("clubs.db") else 0
+          conn = sqlite3.connect("clubs.db")
+          c = conn.cursor()
+          total = c.execute("SELECT COUNT(*) FROM clubs").fetchone()[0]
+          unscanned = c.execute("SELECT COUNT(*) FROM clubs WHERE last_hash = '' OR last_hash IS NULL").fetchone()[0]
+          live_pages = c.execute("SELECT COUNT(*) FROM clubs WHERE career_url != '' AND last_hash NOT IN ('', 'DEAD_LINK', 'NO_CAREERS_PAGE')").fetchone()[0]
+          active_jobs = c.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+          conn.close()
+          print("### Independent Clubs Crawler Summary")
+          print(f"- **SQLite DB Size:** `{size_mb:.2f} MB`")
+          print(f"- **Total Clubs Tracked:** `{total:,}` | **Live Career Pages:** `{live_pages:,}` | **Remaining Unscanned:** `{unscanned:,}`")
+          print(f"- **Active Extracted Jobs in `independent_clubs.xml`:** `{active_jobs:,}`")
+          PY
 
-      - name: Upload Artifact
-        uses: actions/upload-pages-artifact@v3
+      - name: Preserve Enterprise Feed (If Exists)
+        run: |
+          curl -sSfL https://golf-jobs.github.io/golf-jobs-feed/feed.xml -o public/feed.xml \
+            || echo "No live feed.xml found yet"
+
+      - name: Upload Pages Artifact
+        uses: actions/upload-pages-artifact@v5
         with:
           path: public
 
@@ -55,9 +87,9 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Wait for artifact indexing
+      - name: Wait for Artifact Indexing
         run: sleep 10
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
