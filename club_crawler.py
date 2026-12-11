@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
 Global Independent Club Crawler & AI Parser
-Discovers career pages across 28,600+ club domains, uses Gemini 2.5 Flash to extract full HTML job
-descriptions, city/region locations, and structured salaries, preserves unchanged active jobs in SQLite
-with strict foreign-key deletions, rotates daily scans fairly, and enforces JBoard's exact taxonomy.
+Discovers career pages across 28,600+ club domains, pre-filters non-hiring/soft-404 pages,
+uses Gemini Flash to extract full HTML job descriptions, city/region locations, and salaries,
+preserves active jobs in SQLite with strict foreign-key deletions, rotates daily scans fairly,
+and guarantees non-blocking shutdown well before GitHub Actions' 6-hour runner limit.
 """
 
 import concurrent.futures
@@ -30,18 +31,22 @@ DB_FILE = "clubs.db"
 OUTPUT_XML = "public/independent_clubs.xml"
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite")
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-# 8 workers for fast HTTP discovery & hash checks; Gemini calls are serialized via _GEMINI_LOCK below
 MAX_WORKERS = 8
+MAX_IN_FLIGHT = 48
 TIMEOUT = 10
+MAX_READ_SECONDS = 15
+MAX_HTML_BYTES = 524_288  # 512 KB cap prevents hanging on multi-MB PDFs or streaming tarpits
 MIN_DESC_CHARS = 80
-MAX_RUNTIME_SECONDS = (5 * 3600) + (15 * 60)  # 5 hours and 15 minutes
+MAX_RUNTIME_SECONDS = (4 * 3600) + (30 * 60)  # 4h 30m leaves 90m buffer for SQLite cache + Pages deploy
 
-# Strict global rate limiter so concurrent HTTP workers never exceed Gemini's 15 RPM free-tier limit
+# Thread-safe Gemini rate limiter & quota state (<15 RPM free-tier safe)
 _GEMINI_LOCK = threading.Lock()
 _LAST_GEMINI_CALL = 0.0
 GEMINI_MIN_INTERVAL = 4.2
+_EXHAUSTED_MODELS = set()
 
 _XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 
@@ -57,6 +62,24 @@ PRIORITY_COUNTRIES = {
     "ireland", "usa", "united states", "canada", "australia", "spain", "portugal",
     "france", "germany", "uae", "united arab emirates", "global"
 }
+
+HIRING_SIGNAL_WORDS = (
+    "vacanc", "apply", "application", "salary", "hourly", "per hour", "per annum",
+    "full-time", "full time", "part-time", "part time", "seasonal", "permanent",
+    "closing date", "send your cv", "submit your cv", "resume", "job description",
+    "responsibilities", "requirements", "greenkeep", "superintendent", "agronom",
+    "chef", "bartender", "waiting staff", "pro shop", "assistant pro", "pga",
+    "general manager", "club manager", "secretary", "caddie", "barista", "kitchen"
+)
+
+EMPTY_VACANCY_PHRASES = (
+    "no current vacancies",
+    "currently have no vacancies",
+    "there are currently no vacancies",
+    "no job vacancies at present",
+    "no open positions at this time",
+    "we do not currently have any vacancies",
+)
 
 ALLOWED_JOB_TYPES = {"Full-time", "Part-time", "Contract", "Internship", "Temp"}
 
@@ -78,9 +101,71 @@ def _cdata_safe(value):
 def _plain_text(raw_html):
     if not raw_html:
         return ""
-    txt = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", str(raw_html), flags=re.IGNORECASE | re.DOTALL)
+    txt = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", str(raw_html), flags=re.IGNORECASE | re.DOTALL)
     txt = re.sub(r"<[^>]+>", " ", txt)
     return re.sub(r"\s+", " ", html.unescape(txt)).strip()
+
+
+def _normalize_path(url):
+    try:
+        p = urllib.parse.urlsplit(url)
+        return (p.netloc.lower().lstrip("www."), p.path.rstrip("/") or "/")
+    except Exception:
+        return ("", "/")
+
+
+def _safe_fetch_html(url):
+    """
+    Fetches HTML with strict byte cap (512 KB), total wall-clock read deadline (15s),
+    and Content-Type validation so PDFs, binary downloads, or tarpit servers never hang threads.
+    """
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    deadline = time.time() + MAX_READ_SECONDS
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            code = resp.getcode() or 200
+            if code in (404, 410):
+                return None, url, "DEAD_LINK"
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if ctype and not any(t in ctype for t in ("text/html", "application/xhtml", "text/plain", "application/xml", "text/xml")):
+                return None, resp.geturl(), "NON_HTML"
+
+            chunks, total = [], 0
+            while total < MAX_HTML_BYTES:
+                if time.time() > deadline:
+                    return None, resp.geturl(), "TRANSIENT_ERR"
+                block = resp.read(32_768)
+                if not block:
+                    break
+                chunks.append(block)
+                total += len(block)
+
+            html_str = b"".join(chunks).decode("utf-8", errors="ignore")
+            return html_str, resp.geturl(), "OK"
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410):
+            return None, url, "DEAD_LINK"
+        return None, url, "TRANSIENT_ERR"
+    except (TimeoutError, socket.timeout):
+        return None, url, "TRANSIENT_ERR"
+    except urllib.error.URLError as e:
+        if isinstance(getattr(e, "reason", None), (TimeoutError, socket.timeout)):
+            return None, url, "TRANSIENT_ERR"
+        reason_str = str(getattr(e, "reason", "")).lower()
+        if any(dns_err in reason_str for dns_err in ("name or service not known", "nodename nor servname", "no address associated", "getaddrinfo failed")):
+            return None, url, "DEAD_LINK"
+        return None, url, "TRANSIENT_ERR"
+    except Exception:
+        return None, url, "TRANSIENT_ERR"
+
+
+def _is_soft_404(page_html):
+    m_title = re.search(r"<title[^>]*>(.*?)</title>", page_html[:4000], re.IGNORECASE | re.DOTALL)
+    if m_title:
+        t = _plain_text(m_title.group(1)).lower()
+        if any(bad in t for bad in ("page not found", "404 not found", "error 404", "404 -", "not found |")):
+            return True
+    return False
 
 
 # --- STRICT TAXONOMY MAPPERS ---
@@ -216,7 +301,6 @@ def load_csv_to_db(conn):
                 if url.startswith("http"):
                     to_insert.append((url, name, country, "", "", 0))
 
-            # Self-healing check for rows pasted without a newline at column 124+ (rescues The Belfry Hotel & Resort)
             if len(row) >= header_len + 6:
                 extra = row[header_len:]
                 e_name = (extra[0] or "").strip()
@@ -234,63 +318,61 @@ def load_csv_to_db(conn):
 
 # --- PHASE 1: DISCOVERY ---
 def discover_career_page(club_url):
-    try:
-        req = urllib.request.Request(club_url, headers={"User-Agent": USER_AGENT})
-        page_html = urllib.request.urlopen(req, timeout=TIMEOUT).read().decode("utf-8", errors="ignore")
+    page_html, final_home_url, status = _safe_fetch_html(club_url)
+    if status == "DEAD_LINK":
+        return "DEAD_HOST"
+    if not page_html:
+        return "TRANSIENT_ERR"
 
-        keywords = ("career", "job", "vacanc", "employment", "work-with", "work-for", "join-our-team", "join-the-team", "recruitment")
-        anchor_keywords = ("career", "careers", "vacancies", "current vacancies", "jobs", "work with us", "work for us", "join our team", "employment")
+    home_key = _normalize_path(final_home_url)
+    keywords = ("career", "job", "vacanc", "employment", "work-with", "work-for", "join-our-team", "join-the-team", "recruitment")
+    anchor_keywords = ("career", "careers", "vacancies", "current vacancies", "jobs", "work with us", "work for us", "join our team", "employment")
+    skip_exts = (".pdf", ".jpg", ".jpeg", ".png", ".gif", ".svg", ".zip", ".doc", ".docx", ".mp4")
 
-        for m in re.finditer(r'<a[^>]+href=["\']([^"\'#]+)["\'][^>]*>(.*?)</a>', page_html, re.IGNORECASE | re.DOTALL):
-            href = html.unescape(m.group(1)).strip()
-            if not href or href.lower().startswith(("mailto:", "tel:", "javascript:")):
-                continue
-            anchor_txt = _plain_text(m.group(2)).lower()
-            if any(k in href.lower() for k in keywords) or any(ak in anchor_txt for ak in anchor_keywords):
-                return urllib.parse.urljoin(club_url, href)
+    for m in re.finditer(r'<a[^>]+href=["\']([^"\'#]+)["\'][^>]*>(.*?)</a>', page_html, re.IGNORECASE | re.DOTALL):
+        href = html.unescape(m.group(1)).strip()
+        if not href or href.lower().startswith(("mailto:", "tel:", "javascript:")):
+            continue
+        if any(href.lower().split("?")[0].endswith(ext) for ext in skip_exts):
+            continue
+        anchor_txt = _plain_text(m.group(2)).lower()
+        if any(k in href.lower() for k in keywords) or any(ak == anchor_txt or ak in anchor_txt for ak in anchor_keywords):
+            candidate = urllib.parse.urljoin(final_home_url, href)
+            if _normalize_path(candidate) != home_key:
+                return candidate
 
-        for path in ("/vacancies", "/careers", "/jobs"):
-            probe_url = urllib.parse.urljoin(club_url, path)
-            try:
-                probe_req = urllib.request.Request(probe_url, headers={"User-Agent": USER_AGENT})
-                with urllib.request.urlopen(probe_req, timeout=TIMEOUT) as resp:
-                    if resp.getcode() == 200:
-                        return probe_url
-            except Exception:
-                continue
-    except Exception:
-        pass
+    # Probe common CMS paths, rejecting soft-404 redirects back to the homepage
+    for path in ("/vacancies", "/careers", "/jobs"):
+        probe_url = urllib.parse.urljoin(final_home_url, path)
+        p_html, p_final, p_status = _safe_fetch_html(probe_url)
+        if p_status == "OK" and p_html:
+            if _normalize_path(p_final) != home_key and not _is_soft_404(p_html):
+                return p_final
+
     return None
 
 
 # --- PHASE 2: HASHING & EXTRACTION ---
 def fetch_and_hash(url):
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            page_html = resp.read().decode("utf-8", errors="ignore")
+    page_html, _final_url, status = _safe_fetch_html(url)
+    if status in ("DEAD_LINK", "NON_HTML"):
+        return None, "DEAD_LINK"
+    if not page_html or _is_soft_404(page_html):
+        return (None, "DEAD_LINK") if page_html else (None, None)
 
-        cleaned = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", page_html, flags=re.IGNORECASE | re.DOTALL)
-        raw_text = re.sub(r"<[^>]+>", " ", cleaned)
-        raw_text = re.sub(r"\s+", " ", html.unescape(raw_text)).strip()
+    raw_text = _plain_text(page_html)
+    content_hash = hashlib.sha256((raw_text + "v2").encode("utf-8")).hexdigest()
+    return raw_text, content_hash
 
-        content_hash = hashlib.sha256((raw_text + "v2").encode("utf-8")).hexdigest()
-        return raw_text, content_hash
-    except urllib.error.HTTPError as e:
-        if e.code in (404, 410):
-            return None, "DEAD_LINK"
-        return None, None
-    except (TimeoutError, socket.timeout):
-        return None, None
-    except urllib.error.URLError as e:
-        if isinstance(getattr(e, "reason", None), (TimeoutError, socket.timeout)):
-            return None, None
-        reason_str = str(getattr(e, "reason", "")).lower()
-        if any(dns_err in reason_str for dns_err in ("name or service not known", "nodename nor servname", "no address associated", "getaddrinfo failed")):
-            return None, "DEAD_LINK"
-        return None, None
-    except Exception:
-        return None, None
+
+def _worth_ai_extraction(raw_text):
+    """Pre-filters obvious non-hiring or 'no current vacancies' pages to conserve Gemini daily RPD quota."""
+    if not raw_text or len(raw_text) < 120:
+        return False
+    low = raw_text.lower()
+    if len(low) < 900 and any(phrase in low for phrase in EMPTY_VACANCY_PHRASES):
+        return False
+    return any(sig in low for sig in HIRING_SIGNAL_WORDS)
 
 
 # --- PHASE 3: AI PARSING ---
@@ -307,16 +389,11 @@ def _format_club_location(extracted_loc, csv_country):
 def ai_extract_jobs(raw_text, company_name, country):
     global _LAST_GEMINI_CALL
     if not GEMINI_API_KEY:
-        print("No Gemini API key found. Skipping AI extraction.")
         return []
 
-    with _GEMINI_LOCK:
-        elapsed = time.time() - _LAST_GEMINI_CALL
-        if elapsed < GEMINI_MIN_INTERVAL:
-            time.sleep(GEMINI_MIN_INTERVAL - elapsed)
-        _LAST_GEMINI_CALL = time.time()
-
-    api_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    available_models = [m for m in GEMINI_MODELS if m not in _EXHAUSTED_MODELS]
+    if not available_models:
+        return None
 
     prompt = f"""
 You are a strict golf industry job extraction bot. Read the following text from the career page of {company_name} ({country}).
@@ -341,23 +418,49 @@ Text to analyze:
 {raw_text[:10000]}
 """
 
-    payload = {
+    payload_bytes = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
-    }
-    req = urllib.request.Request(api_url, data=json.dumps(payload).encode("utf-8"), method="POST")
-    req.add_header("Content-Type", "application/json")
+    }).encode("utf-8")
 
-    try:
-        with urllib.request.urlopen(req, timeout=25) as response:
-            data = json.loads(response.read().decode("utf-8"))
-        text_resp = data["candidates"][0]["content"]["parts"][0]["text"]
-        text_resp = text_resp.replace("```json", "").replace("```", "").strip()
-        parsed = json.loads(text_resp)
-        return parsed if isinstance(parsed, list) else []
-    except Exception as e:
-        print(f"AI Parse Error for {company_name}: {e}")
-        return None
+    for model_name in available_models:
+        with _GEMINI_LOCK:
+            elapsed = time.time() - _LAST_GEMINI_CALL
+            if elapsed < GEMINI_MIN_INTERVAL:
+                time.sleep(GEMINI_MIN_INTERVAL - elapsed)
+            _LAST_GEMINI_CALL = time.time()
+
+        api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+        req = urllib.request.Request(api_url, data=payload_bytes, headers={"Content-Type": "application/json"}, method="POST")
+
+        try:
+            with urllib.request.urlopen(req, timeout=25) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            text_resp = data["candidates"][0]["content"]["parts"][0]["text"]
+            text_resp = text_resp.replace("```json", "").replace("```", "").strip()
+            parsed = json.loads(text_resp)
+            return parsed if isinstance(parsed, list) else []
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", errors="ignore")
+            except Exception:
+                pass
+            if e.code == 404:
+                print(f"Model {model_name} returned 404; switching to fallback model.")
+                _EXHAUSTED_MODELS.add(model_name)
+                continue
+            if e.code == 429 and ("perday" in err_body.lower() or "daily" in err_body.lower() or "quota" in err_body.lower()):
+                print(f"Daily quota reached on {model_name}; switching to fallback if available.")
+                _EXHAUSTED_MODELS.add(model_name)
+                continue
+            print(f"AI HTTP {e.code} for {company_name} ({model_name})")
+            return None
+        except Exception as e:
+            print(f"AI Parse Error for {company_name} ({model_name}): {e}")
+            return None
+
+    return None
 
 
 # --- PHASE 4: THE PRODUCTION PIPELINE ---
@@ -370,9 +473,14 @@ def process_club(club_data):
 
     career_url = stored_career_url
     if not career_url:
-        career_url = discover_career_page(base_url)
-        if not career_url:
+        discovered = discover_career_page(base_url)
+        if discovered == "DEAD_HOST":
+            return [], base_url, name, "", "DEAD_LINK", checked_ts, True
+        if discovered == "TRANSIENT_ERR":
+            return [], base_url, name, "", last_hash or "", checked_ts, False
+        if not discovered:
             return [], base_url, name, "", "NO_CAREERS_PAGE", checked_ts, True
+        career_url = discovered
 
     raw_text, current_hash = fetch_and_hash(career_url)
 
@@ -381,6 +489,9 @@ def process_club(club_data):
 
     if not raw_text or current_hash is None or current_hash == last_hash:
         return [], base_url, name, career_url, last_hash or "", checked_ts, False
+
+    if not _worth_ai_extraction(raw_text):
+        return [], base_url, name, career_url, current_hash, checked_ts, True
 
     jobs = ai_extract_jobs(raw_text, name, country)
     if jobs is None:
@@ -392,9 +503,7 @@ def process_club(club_data):
         if not isinstance(j, dict):
             continue
         title = str(j.get("title") or "").strip()
-        if not title:
-            continue
-        if any(anti in title.lower() for anti in GLOBAL_TITLE_ANTI_KEYWORDS):
+        if not title or any(anti in title.lower() for anti in GLOBAL_TITLE_ANTI_KEYWORDS):
             continue
 
         desc = str(j.get("description") or "").strip()
@@ -512,16 +621,10 @@ def build_rss(conn):
 
 
 def _club_sort_key(row):
-    """
-    Fair rotation order:
-    1. Unscanned rows (last_hash == '') always run first (priority markets first).
-    2. Previously scanned live clubs rotate by oldest last_checked timestamp so high-SHA256
-       domains are never starved across daily 5h15m windows.
-    """
     _url, _name, country, _career_url, last_hash, last_checked = row
     is_unscanned = 0 if not last_hash else 1
     is_priority = 0 if (country or "").strip().lower() in PRIORITY_COUNTRIES else 1
-    return (is_unscanned, last_checked or 0, is_priority)
+    return (is_unscanned, is_priority, last_checked or 0)
 
 
 def main():
@@ -543,6 +646,7 @@ def main():
     jobs_to_insert = []
     scanned_count = 0
     start_time = time.time()
+    deadline = start_time + MAX_RUNTIME_SECONDS
 
     def _flush_batch():
         if not updates_to_make and not clubs_to_clear and not jobs_to_insert:
@@ -570,43 +674,59 @@ def main():
             jobs_to_insert.clear()
         conn.commit()
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = [
-            executor.submit(process_club, (row[0], row[1], row[2], row[3], row[4]))
-            for row in clubs
-        ]
+    # Non-context-manager ThreadPoolExecutor + bounded sliding window guarantees
+    # immediate non-blocking exit on deadline (avoids __exit__ shutdown(wait=True) hangs)
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS)
+    club_iter = iter(clubs)
+    in_flight = set()
 
-        for future in concurrent.futures.as_completed(futures):
-            if time.time() - start_time > MAX_RUNTIME_SECONDS:
-                print("Approaching GitHub's 6-hour limit! Stopping gracefully and committing progress...")
-                executor.shutdown(wait=False, cancel_futures=True)
+    try:
+        while time.time() < deadline:
+            while len(in_flight) < MAX_IN_FLIGHT:
+                try:
+                    row = next(club_iter)
+                    in_flight.add(executor.submit(process_club, (row[0], row[1], row[2], row[3], row[4])))
+                except StopIteration:
+                    break
+
+            if not in_flight:
                 break
 
-            try:
-                result = future.result()
-            except Exception:
-                continue
-            if not result:
-                continue
+            done, in_flight = concurrent.futures.wait(
+                in_flight, timeout=10.0, return_when=concurrent.futures.FIRST_COMPLETED
+            )
 
-            scanned_count += 1
-            extracted_jobs, base_url, _name, career_url, current_hash, checked_ts, changed = result
-            updates_to_make.append((career_url, current_hash, checked_ts, base_url))
+            for future in done:
+                try:
+                    result = future.result()
+                except Exception:
+                    continue
+                if not result:
+                    continue
 
-            if changed:
-                clubs_to_clear.append((base_url, career_url))
-                if extracted_jobs:
-                    print(f"Found {len(extracted_jobs)} jobs at {base_url}")
-                    for j in extracted_jobs:
-                        jobs_to_insert.append((
-                            j["job_reference"], j["title"], j["company"], j["apply_url"],
-                            j["description"], j["location"], j["category"], j["job_type"],
-                            j["remote"], j["pubDate"], j["salary_min"], j["salary_max"],
-                            j["currency"], j["interval"], j["club_url"],
-                        ))
+                scanned_count += 1
+                extracted_jobs, base_url, _name, career_url, current_hash, checked_ts, changed = result
+                updates_to_make.append((career_url, current_hash, checked_ts, base_url))
 
-            if scanned_count % 250 == 0:
-                _flush_batch()
+                if changed:
+                    clubs_to_clear.append((base_url, career_url))
+                    if extracted_jobs:
+                        print(f"Found {len(extracted_jobs)} jobs at {base_url}")
+                        for j in extracted_jobs:
+                            jobs_to_insert.append((
+                                j["job_reference"], j["title"], j["company"], j["apply_url"],
+                                j["description"], j["location"], j["category"], j["job_type"],
+                                j["remote"], j["pubDate"], j["salary_min"], j["salary_max"],
+                                j["currency"], j["interval"], j["club_url"],
+                            ))
+
+                if scanned_count % 200 == 0:
+                    _flush_batch()
+
+        if time.time() >= deadline:
+            print("Reached 4h30m graceful runtime cap! Saving SQLite state and building XML...")
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
     _flush_batch()
     build_rss(conn)
