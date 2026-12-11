@@ -69,6 +69,8 @@ _BOILERPLATE_MARKERS = [
     "equal employment opportunity",
 ]
 
+ALLOWED_JOB_TYPES = {"Full-time", "Part-time", "Contract", "Internship", "Temp"}
+
 
 # --- XML & HTML SANITIZATION ---
 def _xml_safe(value):
@@ -165,18 +167,23 @@ def map_category(raw_cat, title, desc):
 
 
 def map_job_type(raw_type, title):
-    search_text = f"{str(raw_type)} {str(title)}".lower()
-    if "intern" in search_text or "apprentice" in search_text:
-        return "Internship"
-    if "temp" in search_text or "seasonal" in search_text or "summer" in search_text or "casual" in search_text:
-        return "Temp"
-    if "contract" in search_text or "freelance" in search_text or "fixed term" in search_text or "fixed-term" in search_text:
-        return "Contract"
-    if "part-time" in search_text or "part time" in search_text or "pt " in search_text:
-        return "Part-time"
-    if "full-time" in search_text or "full time" in search_text or "ft " in search_text or "permanent" in search_text:
-        return "Full-time"
-    return ""
+    """Maps any raw ATS, JSON-LD, or AI job type strictly to the 5 Google-synced JBoard Job Types (or blank)."""
+    norm = re.sub(r"[_\-/|]+", " ", f"{str(raw_type or '')} {str(title or '')}".lower())
+    norm = re.sub(r"\s+", " ", norm).strip()
+
+    result = ""
+    if re.search(r"\b(intern|internship|internships|apprentice|apprenticeship|trainee|placement)\b", norm):
+        result = "Internship"
+    elif re.search(r"\b(temp|temporary|seasonal|summer|winter|casual|zero hour|zero hours|per diem|on call)\b", norm):
+        result = "Temp"
+    elif re.search(r"\b(contract|contractor|freelance|fixed term|ftc|maternity cover)\b", norm):
+        result = "Contract"
+    elif re.search(r"\b(part time|parttime|pt)\b", norm):
+        result = "Part-time"
+    elif re.search(r"\b(full time|fulltime|ft|permanent|regular)\b", norm):
+        result = "Full-time"
+
+    return result if result in ALLOWED_JOB_TYPES else ""
 
 
 # --- LOCATION NORMALIZATION & SINGLE-BRAND RESOLUTION ---
@@ -1428,7 +1435,8 @@ def _passes_golf_filters(job, golf_only=False):
         return False
     if not golf_only:
         return True
-    search_blob = f"{title_low} {job.get('company', '').lower()} {job.get('category', '').lower()} {_plain_text(job.get('description', '')).lower()}"
+    # Intentionally excludes job['company'] so employer labels like 'Nike Golf' never auto-pass non-golf roles
+    search_blob = f"{title_low} {job.get('apply_url', '').lower()} {job.get('category', '').lower()} {_plain_text(job.get('description', '')).lower()}"
     return any(k in search_blob for k in GOLF_KEYWORDS)
 
 
