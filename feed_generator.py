@@ -1435,7 +1435,7 @@ def _passes_golf_filters(job, golf_only=False):
         return False
     if not golf_only:
         return True
-    # Intentionally excludes job['company'] so employer labels like 'Nike Golf' never auto-pass non-golf roles
+    # Excludes job['company'] so employer labels like 'Nike Golf' never auto-pass non-golf roles
     search_blob = f"{title_low} {job.get('apply_url', '').lower()} {job.get('category', '').lower()} {_plain_text(job.get('description', '')).lower()}"
     return any(k in search_blob for k in GOLF_KEYWORDS)
 
