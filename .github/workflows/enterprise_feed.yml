@@ -18,23 +18,47 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Create Public Folder
         run: mkdir -p public
 
-      - name: Run Enterprise Feed Generator
-        run: python3 feed_generator.py --config sources.json --out public/feed.xml
+      - name: Run Enterprise Feed Generator & Build Summary
+        run: |
+          python3 feed_generator.py --config sources.json --out public/feed.xml 2> feed_report.log
+          cat feed_report.log >&2
+
+          TOTAL_LINE=$(grep "^TOTAL:" feed_report.log || echo "TOTAL: 0 jobs")
+          FAIL_COUNT=$(grep -c "^FAIL" feed_report.log || true)
+          OK_COUNT=$(grep -c "^OK" feed_report.log || true)
+          FILTER_COUNT=$(grep -c "^FILTER" feed_report.log || true)
+
+          {
+            echo "### Enterprise Feed Build Summary"
+            echo "- **Output:** \`public/feed.xml\` (${TOTAL_LINE})"
+            echo "- **Unfiltered Sources OK:** ${OK_COUNT} | **Filtered Sources OK:** ${FILTER_COUNT} | **Failed Sources:** ${FAIL_COUNT}"
+            if [ "${FAIL_COUNT}" -gt 0 ]; then
+              echo ""
+              echo "#### Failed Sources"
+              echo "\`\`\`text"
+              grep "^FAIL" feed_report.log
+              echo "\`\`\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Preserve Independent Clubs Feed (If Exists)
-        run: curl -sSf https://golf-jobs.github.io/golf-jobs-feed/independent_clubs.xml -o public/independent_clubs.xml || echo "No clubs feed yet"
+        run: |
+          curl -sSfL https://golf-jobs.github.io/golf-jobs-feed/independent_clubs.xml -o public/independent_clubs.xml \
+            || echo "No live independent_clubs.xml found yet"
 
-      - name: Upload Artifact
-        uses: actions/upload-pages-artifact@v3
+      - name: Upload Pages Artifact
+        uses: actions/upload-pages-artifact@v5
         with:
           path: public
 
@@ -45,9 +69,9 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Wait for artifact indexing
+      - name: Wait for Artifact Indexing
         run: sleep 10
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
